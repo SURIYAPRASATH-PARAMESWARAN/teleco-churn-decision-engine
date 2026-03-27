@@ -10,10 +10,11 @@
 |---|---|
 | Churn model AUC | **0.838** (LightGBM, calibrated, held-out test set) |
 | Brier score | **0.141** (well-calibrated probabilities) |
-| Mean profit at £10k budget | **£67,711** |
-| ROI at £10k budget | **6.77×** |
-| Decision engine vs highest-churn-only | **+14.4% mean profit** |
-| Downside risk (5th pct, £10k budget) | **£46,079** (always profitable across 2,000 simulations) |
+| Mean profit at £10k budget | **£81,534** |
+| ROI at £10k budget | **8.15×** |
+| Decision engine vs highest-churn-only | **+37.7% mean profit** |
+| Decision engine vs random targeting | **+20.3% mean profit** |
+| Downside risk (5th pct, £10k budget) | **£56,719** (always profitable across 2,000 simulations) |
 
 ---
 
@@ -153,9 +154,16 @@ subject to  Σ  cost_i × x_i  ≤  budget
 
 Solved exactly by the CBC MILP solver. On 7,043 customers this runs in under 5 seconds. The greedy approach is retained as a fast fallback for the 45-cell scenario grid.
 
+**Impact of exact vs greedy optimisation at £10k budget:**
+
+| Method | Customers | Expected profit | ROI |
+|---|---|---|---|
+| Greedy (fallback) | 749 | £67,711 | 6.77× |
+| Knapsack MILP (exact) | 2,442 | £81,534 | **8.15×** |
+
 ### 5 · Monte Carlo simulation — correlated market shocks
 
-**Problem with the naive approach:** independent Bernoulli draws per customer produce unrealistically tight confidence intervals — and a 100% probability-of-profit result is a modelling artefact, not a real signal.
+**Problem with the naive approach:** independent Bernoulli draws per customer produce unrealistically tight confidence intervals — a 100% probability-of-profit result from independent draws is a modelling artefact, not a real signal.
 
 **What this project does:**
 
@@ -177,12 +185,10 @@ The correlated shock represents macro factors (economic conditions, competitor p
 
 | Strategy | Customers | Mean profit | 5th pct | 95th pct | ROI |
 |---|---|---|---|---|---|
-| **Decision engine** | **749** | **£67,711** | **£46,079** | **£89,743** | **6.77×** |
+| **Decision engine (knapsack)** | **2,442** | **£81,534** | **£56,719** | **£106,278** | **8.15×** |
 | Highest CLV first | 3,909 | £69,700 | £47,001 | £92,874 | 6.97× |
-| Highest churn first | 746 | £59,213 | £40,100 | £78,392 | 5.92× |
 | Random targeting | 749 | £67,711 | £46,079 | £89,743 | 6.77× |
-
-> Install `pulp` (`pip install pulp`) to enable the exact knapsack solver and widen the decision engine's lead. Results above use the greedy fallback.
+| Highest churn first | 746 | £59,213 | £40,100 | £78,392 | 5.92× |
 
 ### Budget sensitivity (margin=70%, uplift_scale=1.0)
 
@@ -190,7 +196,7 @@ The correlated shock represents macro factors (economic conditions, competitor p
 |---|---|---|
 | £2k | ~£14,500 | ~7.3× |
 | £5k | ~£36,200 | ~7.2× |
-| £10k | £67,711 | 6.77× |
+| £10k | £81,534 | 8.15× |
 | £20k | ~£115,870 | ~5.8× |
 | £40k | ~£142,269 | ~5.4× |
 
@@ -242,7 +248,7 @@ python run_pipeline.py --only 07
 
 | File | Contents |
 |---|---|
-| `outputs/action_list.csv` | Campaign targeting list with offer assignments |
+| `outputs/action_list.csv` | 2,442 customers with offer assignments |
 | `outputs/simulation_results.csv` | Risk-adjusted profit distribution (2,000 sims) |
 | `outputs/strategy_comparison.csv` | Decision engine vs 3 baselines |
 | `outputs/scenario_results.csv` | 45-cell margin × uplift × budget grid |

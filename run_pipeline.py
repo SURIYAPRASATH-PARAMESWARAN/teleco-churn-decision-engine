@@ -32,6 +32,7 @@ STEPS = [
     ("07", "07_simulation.py",          "Monte Carlo simulation"),
     ("08", "08_strategy_comparison.py", "Strategy comparison"),
     ("09", "09_scenario_analysis.py",   "Scenario stress-test"),
+    ("10", "10_plots.py",                "Generate report figures"),
 ]
 
 
