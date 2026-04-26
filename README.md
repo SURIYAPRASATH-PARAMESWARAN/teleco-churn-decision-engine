@@ -1,6 +1,6 @@
 # Profit-Optimised Customer Retention Engine
 
-> End-to-end ML system that converts churn prediction into financially optimal, risk-aware marketing decisions — maximising expected profit under a budget constraint, not just model accuracy.
+> End-to-end ML system that converts churn prediction into financially optimal, risk-aware marketing decisions — maximising expected profit under a budget constraint, not just model accuracy. The trained model is served via a FastAPI REST API, containerised with Docker, returning churn probability, CLV, recommended offer, and expected profit per customer.
 
 ---
 
@@ -58,7 +58,13 @@ data/raw/
         │
         ├──▶ 07_simulation.py           Monte Carlo with market shock
         ├──▶ 08_strategy_comparison.py  Benchmark vs baselines
-        └──▶ 09_scenario_analysis.py    45-cell stress-test grid
+        ├──▶ 09_scenario_analysis.py    45-cell stress-test grid
+        └──▶ 10_plots.py                Report figures
+                   │
+                   ▼
+         FastAPI REST API
+         (Dockerised — /predict
+          /score-batch /health)
 ```
 
 ---
@@ -86,9 +92,17 @@ LightGBM captures non-linear interactions (e.g. high charges × month-to-month c
 
 > AUC is marginally lower but Brier score is better — the LightGBM model produces better-calibrated probabilities, which is what matters for expected profit calculations downstream.
 
+**Data split (from pipeline run):**
+
+| Split | Rows | Churn rate |
+|---|---|---|
+| Train | 4,577 | ~26.5% |
+| Calibration | 1,057 | ~26.5% |
+| Test | 1,409 | ~26.5% |
+
 ### 2 · Customer Lifetime Value — survival-adjusted
 
-**Problem with the naive approach:** three hardcoded `if/elif` branches on contract type (6 / 12 / 24 months). Ignores churn probability entirely. A month-to-month customer with 5 years of tenure gets the same CLV as a brand-new one.
+**Problem with the naive approach:** three hardcoded `if/elif` branches on contract type. Ignores churn probability entirely. A month-to-month customer with 5 years of tenure gets the same CLV as a brand-new one.
 
 **What this project does:**
 
@@ -99,7 +113,7 @@ monthly_discount   = (1 + annual_discount_rate)^(1/12) − 1
 CLV = MonthlyCharges × margin / (monthly_churn_rate + monthly_discount)
 ```
 
-This is a geometric survival model. CLV is a continuous function of the model's output — customers the model is confident will leave soon get a low CLV; loyal customers get a high one. The 12% annual discount rate (WACC proxy) prevents infinite CLV for near-zero churn customers.
+This is a geometric survival model. CLV is a continuous function of the model's output — customers the model is confident will leave soon get a low CLV; loyal customers get a high one.
 
 **Actual CLV distribution (7,043 customers):**
 
@@ -112,7 +126,7 @@ This is a geometric survival model. CLV is a continuous function of the model's 
 
 ### 3 · Uplift model — incremental save probability
 
-**Problem with the naive approach:** `save_prob = churn_prob × magic_scalar`. This is not a probability of anything meaningful. High-churn customers get high save probability regardless of whether the offer actually works for them.
+**Problem with the naive approach:** `save_prob = churn_prob × magic_scalar`. High-churn customers get high save probability regardless of whether the offer actually works for them.
 
 **What this project does (T-learner approximation):**
 
@@ -121,15 +135,13 @@ churn_treated = churn_prob × (1 − offer_effectiveness × segment_receptivity)
 uplift        = churn_prob − churn_treated
 ```
 
-This is a principled T-learner: estimate outcomes under treatment and control separately, take the difference. The assumptions are explicit, parameterised, and stress-tested across a full scenario grid. A production system would replace these with A/B test labels; the architecture supports that swap — `uplift` is just a column in `decision_table.csv`.
+A production system would replace these with A/B test labels; the architecture supports that swap — `uplift` is just a column in `decision_table.csv`.
 
 **Expected profit formula:**
 
 ```
 E[profit] = uplift × CLV × retention_effectiveness − cost
 ```
-
-`retention_effectiveness` captures the fact that a saved customer may downgrade — not all CLV is recoverable.
 
 **Offer menu:**
 
@@ -139,12 +151,19 @@ E[profit] = uplift × CLV × retention_effectiveness − cost
 | Discount | £10 | 28% | 38% |
 | Call | £15 | 42% | 52% |
 
+**Offer mix at £10k budget (from pipeline run):**
+
+| Offer | Customers |
+|---|---|
+| Email | 1,725 |
+| Discount | 496 |
+| Call | 221 |
+
 ### 4 · Budget optimisation — 0/1 knapsack (MILP)
 
 **Problem with the naive approach:** greedy sort-and-pick is suboptimal when offer costs vary. A £15 call blocks three £5 emails that together yield more expected profit.
 
 **What this project does:**
-Formulates customer selection as a binary integer programme using PuLP:
 
 ```
 maximise    Σ  expected_profit_i × x_i
@@ -152,22 +171,20 @@ subject to  Σ  cost_i × x_i  ≤  budget
             x_i ∈ {0, 1}
 ```
 
-Solved exactly by the CBC MILP solver. On 7,043 customers this runs in under 5 seconds. The greedy approach is retained as a fast fallback for the 45-cell scenario grid.
+Solved exactly by the CBC MILP solver via PuLP. On 7,043 customers this runs in under 5 seconds.
 
 **Impact of exact vs greedy optimisation at £10k budget:**
 
 | Method | Customers | Expected profit | ROI |
 |---|---|---|---|
 | Greedy (fallback) | 749 | £67,711 | 6.77× |
-| Knapsack MILP (exact) | 2,442 | £81,534 | **8.15×** |
+| Knapsack MILP (exact) | 2,442 | **£81,534** | **8.15×** |
 
 ### 5 · Monte Carlo simulation — correlated market shocks
 
-**Problem with the naive approach:** independent Bernoulli draws per customer produce unrealistically tight confidence intervals — a 100% probability-of-profit result from independent draws is a modelling artefact, not a real signal.
+**Problem with the naive approach:** independent Bernoulli draws per customer produce unrealistically tight confidence intervals.
 
 **What this project does:**
-
-Each simulation round draws a shared market shock from a Beta distribution:
 
 ```
 shock_s  ~ Beta(20, 20) × 2   (mean = 1.0, std ≈ 0.14)
@@ -175,7 +192,7 @@ p_eff_i  = clip(uplift_i × shock_s, 0, 1)
 saved_i  ~ Bernoulli(p_eff_i)
 ```
 
-The correlated shock represents macro factors (economic conditions, competitor pricing) that shift all customers simultaneously. This widens the confidence interval realistically.
+The correlated shock represents macro factors (economic conditions, competitor pricing) that shift all customers simultaneously.
 
 ---
 
@@ -197,10 +214,8 @@ The correlated shock represents macro factors (economic conditions, competitor p
 | £2k | ~£14,500 | ~7.3× |
 | £5k | ~£36,200 | ~7.2× |
 | £10k | £81,534 | 8.15× |
-| £20k | ~£115,870 | ~5.8× |
-| £40k | ~£142,269 | ~5.4× |
-
-ROI decreases with budget due to diminishing returns — highest expected-profit customers are targeted first.
+| £20k | £115,870 | 5.79× |
+| £40k | £142,269 | 5.39× |
 
 ### Scenario stress-test (top 5 by mean profit)
 
@@ -211,6 +226,144 @@ ROI decreases with budget due to diminishing returns — highest expected-profit
 | 55% | 1.00 | £40k | £107,369 | 4.15× |
 | 70% | 0.75 | £40k | £100,765 | 3.90× |
 | 55% | 1.00 | £20k | £87,649 | 4.38× |
+
+---
+
+## Deployment
+
+### Local API (no Docker)
+
+```bash
+# 1. Run full pipeline first
+python run_pipeline.py
+
+# 2. Start the server
+uvicorn api.app:app --host 0.0.0.0 --port 8000 --reload
+
+# 3. Interactive docs
+open http://localhost:8000/docs
+```
+
+### Docker
+
+```bash
+# Build
+docker build -t retention-api .
+
+# Run — mount models directory so API loads trained weights
+docker run -p 8000:8000 \
+  -v $(pwd)/models:/app/models \
+  -v $(pwd)/outputs:/app/outputs \
+  retention-api
+
+# Health check
+curl http://localhost:8000/health
+# → {"status":"ok","model_loaded":true,"error":null}
+```
+
+### API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/health` | Liveness check — returns 200 even if model not loaded |
+| POST | `/predict` | Score one customer → churn prob, CLV, offer, expected profit |
+| POST | `/score-batch` | Score up to 1,000 customers → ranked action list |
+
+### Example: single prediction
+
+```bash
+curl -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "customerID": "7590-VHVEG",
+    "tenure": 1,
+    "MonthlyCharges": 29.85,
+    "TotalCharges": 29.85,
+    "Contract": "Month-to-month",
+    "PaymentMethod": "Electronic check",
+    "InternetService": "DSL",
+    "OnlineBackup": "Yes",
+    "PaperlessBilling": "Yes",
+    "gender": "Female",
+    "SeniorCitizen": 0,
+    "Partner": "Yes",
+    "Dependents": "No"
+  }'
+```
+
+```json
+{
+  "customerID": "7590-VHVEG",
+  "churn_prob": 0.6389,
+  "churn_risk": "HIGH",
+  "clv": 333.10,
+  "segment": "new",
+  "recommended_offer": "discount",
+  "offer_cost": 10.0,
+  "uplift": 0.1431,
+  "expected_profit": 8.11,
+  "action": "CONTACT",
+  "latency_ms": 3.8
+}
+```
+
+---
+
+## Quickstart
+
+```bash
+# 1. Install dependencies
+pip install -r requirements.txt
+
+# 2. Download dataset and place at data/raw/telco_churn.csv
+# https://www.kaggle.com/datasets/blastchar/telco-customer-churn
+
+# 3. Run full pipeline (~30 seconds)
+python run_pipeline.py
+
+# 4. Resume from a specific step
+python run_pipeline.py --from 05
+
+# 5. Run one step only
+python run_pipeline.py --only 07
+```
+
+---
+
+## Project structure
+
+```
+teleco-churn-decision-engine/
+├── api/
+│   └── app.py                        # FastAPI — /predict, /score-batch, /health
+├── src/
+│   ├── 01_clean.py                   # Data cleaning
+│   ├── 02_features.py                # 12 engineered features
+│   ├── 03_churn_model.py             # LightGBM, 3-way split, calibration
+│   ├── 04_clv.py                     # Survival-adjusted CLV
+│   ├── 05_decision_engine.py         # T-learner uplift, expected profit
+│   ├── 06_optimizer.py               # 0/1 knapsack (MILP)
+│   ├── 07_simulation.py              # Monte Carlo + correlated market shock
+│   ├── 08_strategy_comparison.py     # Benchmark vs baselines
+│   ├── 09_scenario_analysis.py       # Stress-test grid
+│   └── 10_plots.py                   # Report figures
+├── models/
+│   └── churn_model.pkl               # Saved after run_pipeline.py
+├── data/
+│   ├── raw/
+│   └── processed/
+├── outputs/
+│   ├── action_list.csv               # 2,442 customers with offer assignments
+│   ├── simulation_results.csv        # Risk-adjusted profit distribution
+│   ├── strategy_comparison.csv       # Decision engine vs 3 baselines
+│   └── scenario_results.csv          # 45-cell margin × uplift × budget grid
+├── reports/figures/                  # All generated plots
+├── Dockerfile
+├── config.py
+├── run_pipeline.py
+├── requirements.txt
+└── README.md
+```
 
 ---
 
@@ -228,60 +381,6 @@ ROI decreases with budget due to diminishing returns — highest expected-profit
 
 ---
 
-## How to run
+## Tech Stack
 
-```bash
-# Install dependencies
-pip install pandas numpy scikit-learn lightgbm pulp joblib
-
-# Full pipeline (~30 seconds)
-python run_pipeline.py
-
-# Resume from a specific step
-python run_pipeline.py --from 05
-
-# Run one step only
-python run_pipeline.py --only 07
-```
-
-**Key outputs:**
-
-| File | Contents |
-|---|---|
-| `outputs/action_list.csv` | 2,442 customers with offer assignments |
-| `outputs/simulation_results.csv` | Risk-adjusted profit distribution (2,000 sims) |
-| `outputs/strategy_comparison.csv` | Decision engine vs 3 baselines |
-| `outputs/scenario_results.csv` | 45-cell margin × uplift × budget grid |
-| `models/churn_model.pkl` | Serialised LightGBM + isotonic calibrator |
-
----
-
-## Project structure
-
-```
-retention_engine/
-├── config.py                     ← all constants (single source of truth)
-├── run_pipeline.py               ← single entry point
-├── src/
-│   ├── 01_clean.py               ← data cleaning
-│   ├── 02_features.py            ← 12 engineered features
-│   ├── 03_churn_model.py         ← LightGBM, 3-way split, calibration
-│   ├── 04_clv.py                 ← survival-adjusted CLV
-│   ├── 05_decision_engine.py     ← T-learner uplift, expected profit
-│   ├── 06_optimizer.py           ← 0/1 knapsack (MILP)
-│   ├── 07_simulation.py          ← Monte Carlo + correlated market shock
-│   ├── 08_strategy_comparison.py ← benchmark vs baselines
-│   └── 09_scenario_analysis.py   ← stress-test grid
-├── data/
-│   ├── raw/
-│   └── processed/
-├── models/
-├── outputs/
-└── reports/figures/
-```
-
----
-
-## Stack
-
-Python 3.11 · pandas · NumPy · scikit-learn · LightGBM · PuLP (CBC solver) · joblib
+`Python 3.11` · `LightGBM` · `scikit-learn` · `PuLP (CBC solver)` · `pandas` · `NumPy` · `matplotlib` · `joblib` · `FastAPI` · `uvicorn` · `Docker` · `pytest`
